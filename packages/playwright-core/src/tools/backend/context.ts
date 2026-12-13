@@ -19,7 +19,7 @@ import os from 'os';
 import path from 'path';
 
 import debug from 'debug';
-import { escapeRegExp, escapeWithQuotes } from '@isomorphic/stringUtils';
+import { escapeHTML, escapeHTMLAttribute, escapeRegExp, escapeWithQuotes } from '@isomorphic/stringUtils';
 import { urlMatches } from '@isomorphic/urlMatch';
 import { disposeAll } from '@isomorphic/disposable';
 import { eventsHelper } from '@utils/eventsHelper';
@@ -150,6 +150,7 @@ export class Context {
 
   private _webmcpToolsSignature = '';
   private _redactUrlParamsRegex: RegExp | undefined;
+  private _secretRegexes: { name: string, regex: RegExp }[] = [];
 
   private _pendingUnhandledRejections: unknown[] = [];
   private _unhandledRejectionListeners = new Set<(reason: unknown) => void>();
@@ -171,6 +172,16 @@ export class Context {
     // The value ends where a URL would end inside markdown, YAML or JSON.
     if (redactUrlParams?.length)
       this._redactUrlParamsRegex = new RegExp(`([?&#](?:${redactUrlParams.map(escapeRegExp).join('|')})=)[^&#\\s"'<>()\\[\\]\`\\\\]+`, 'gi');
+
+    // One regex per secret: V8 runs one combined regex for all secrets about 100 times slower.
+    // Longest secret first, so that a secret that contains another one is replaced whole.
+    const secrets = Object.entries(this.config.secrets ?? {}).filter(([, value]) => !!value);
+    for (const [name, value] of secrets.sort(([, a], [, b]) => b.length - a.length)) {
+      // Longest form first, for the same reason.
+      const forms = [value, ...base64Variants(value)].sort((a, b) => b.length - a.length);
+      this._secretRegexes.push({ name, regex: new RegExp(forms.map(encodedTextPattern).join('|'), 'g') });
+    }
+
     testDebug('create context');
     process.on('unhandledRejection', this._onUnhandledRejection);
   }
@@ -578,15 +589,58 @@ export class Context {
   }
 
   redactSecrets(text: string): string {
-    for (const [secretName, secretValue] of Object.entries(this.config.secrets ?? {})) {
-      if (!secretValue)
-        continue;
-      text = text.replaceAll(secretValue, `<secret>${secretName}</secret>`);
-    }
+    for (const { name, regex } of this._secretRegexes)
+      text = text.replace(regex, `<secret>${name}</secret>`);
     if (this._redactUrlParamsRegex)
       text = text.replace(this._redactUrlParamsRegex, '$1<redacted>');
     return text;
   }
+}
+
+// Secrets can reach tool output encoded by the page or by the server, in any mix of encodings.
+// A regex source that matches `text` with each character in any of its encoded forms.
+function encodedTextPattern(text: string): string {
+  return Array.from(text, char => `(?:${characterForms(char).map(escapeRegExp).join('|')})`).join('');
+}
+
+// Every way one character can appear: as itself, URL-encoded, HTML-escaped or as \uXXXX escapes,
+// and each of those JSON-escaped once or twice: tool results JSON-encode page data, which can itself
+// be JSON (e.g. browser_evaluate on a page whose inline <script> JSON writes "<" as \u003c).
+function characterForms(char: string): string[] {
+  // \uXXXX escapes one UTF-16 code unit, so a character such as an emoji needs two of them.
+  const codeUnitsHex = char.split('').map(unit => unit.charCodeAt(0).toString(16).padStart(4, '0'));
+  const forms = [
+    char,
+    encodeURIComponent(char),
+    new URLSearchParams({ v: char }).toString().slice('v='.length),
+    escapeHTML(char),
+    escapeHTMLAttribute(char),
+    codeUnitsHex.map(hex => `\\u${hex}`).join(''),
+    codeUnitsHex.map(hex => `\\u${hex.toUpperCase()}`).join(''),
+  ];
+  const jsonOnce = forms.map(jsonEscape);
+  const jsonTwice = jsonOnce.map(jsonEscape);
+  // Longest first, so that a secret ending in a backslash does not leave the escaping backslash behind.
+  return [...new Set([...forms, ...jsonOnce, ...jsonTwice])].sort((a, b) => b.length - a.length);
+}
+
+function jsonEscape(text: string): string {
+  return JSON.stringify(text).slice(1, -1);
+}
+
+// Base64 encodes each group of 3 bytes as 4 characters. Inside a longer value, such as Basic auth
+// "user:password", the groups at the ends of the secret also hold bytes of the text around it.
+// So match only the secret bytes that fill whole groups, for each of the 3 places a group can start.
+// Skip parts shorter than 6 bytes (8 characters): those match other base64 data by chance.
+function base64Variants(value: string): string[] {
+  const secret = Buffer.from(value);
+  const variants = [secret.toString('base64')];
+  for (const skippedBytes of [0, 1, 2]) {
+    const wholeGroupBytes = Math.floor((secret.length - skippedBytes) / 3) * 3;
+    if (wholeGroupBytes >= 6)
+      variants.push(secret.subarray(skippedBytes, skippedBytes + wholeGroupBytes).toString('base64'));
+  }
+  return variants;
 }
 
 function originOrHostGlob(originOrHost: string) {

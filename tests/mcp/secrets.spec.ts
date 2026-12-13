@@ -270,3 +270,99 @@ test('secrets are redacted in thrown tool errors', async ({ startClient, server 
   });
   expect(JSON.stringify(response)).not.toContain('password123');
 });
+
+test('secrets are redacted when HTML-escaped', async ({ startClient, server }) => {
+  const secretsFile = test.info().outputPath('secrets.env');
+  await fs.promises.writeFile(secretsFile, `X-PASSWORD=p<a&s"s'w>`);
+
+  const { client } = await startClient({
+    args: ['--secrets', secretsFile],
+  });
+
+  server.setContent('/', `<div title="p&lt;a&amp;s&#34;s&#x27;w&gt;">p&lt;a&amp;s&#34;s&#x27;w&gt;</div>`, 'text/html');
+  await client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.PREFIX },
+  });
+
+  const response = await client.callTool({
+    name: 'browser_evaluate',
+    arguments: { function: `() => document.body.innerHTML` },
+  });
+  expect(response).toHaveResponse({
+    result: expect.stringContaining('<div title=\\"<secret>X-PASSWORD</secret>\\"><secret>X-PASSWORD</secret></div>'),
+  });
+});
+
+test('secrets are redacted when URL-encoded', async ({ startClient, server }) => {
+  const secretsFile = test.info().outputPath('secrets.env');
+  await fs.promises.writeFile(secretsFile, 'X-EMAIL=user+tag@example.com\nX-PASSWORD=pass word!');
+
+  const { client } = await startClient({
+    args: ['--secrets', secretsFile],
+  });
+
+  // encodeURIComponent for the email; form encoding ('+' for space) for the password.
+  const query = `email=${encodeURIComponent('user+tag@example.com')}&password=${new URLSearchParams({ p: 'pass word!' }).toString().slice(2)}`;
+  server.setContent(`/login?${query}`, `<title>Login</title>`, 'text/html');
+
+  const response = await client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: `${server.PREFIX}/login?${query}` },
+  });
+  expect(response).toHaveResponse({
+    page: `- Page URL: ${server.PREFIX}/login?email=<secret>X-EMAIL</secret>&password=<secret>X-PASSWORD</secret>
+- Page Title: Login`,
+  });
+  const text = JSON.stringify(response);
+  expect(text).not.toContain('example.com');
+  expect(text).not.toContain('pass+word');
+});
+
+test('secrets are redacted when unicode-escaped in page JSON', async ({ startClient, server }) => {
+  const secretsFile = test.info().outputPath('secrets.env');
+  await fs.promises.writeFile(secretsFile, 'X-PASSWORD=p<a"ss');
+
+  const { client } = await startClient({
+    args: ['--secrets', secretsFile],
+  });
+
+  // Servers write "<" in inline <script> JSON as <, so that a value cannot close the tag.
+  server.setContent('/', `<script id="state" type="application/json">{"password":"p\\u003ca\\"ss"}</script>`, 'text/html');
+  await client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.PREFIX },
+  });
+
+  const response = await client.callTool({
+    name: 'browser_evaluate',
+    arguments: { function: `() => document.getElementById('state').textContent` },
+  });
+  expect(response).toHaveResponse({
+    result: expect.stringContaining('password\\":\\"<secret>X-PASSWORD</secret>\\"'),
+  });
+});
+
+test('secrets are redacted in a mix of encodings', async ({ startClient, server }) => {
+  const secretsFile = test.info().outputPath('secrets.env');
+  await fs.promises.writeFile(secretsFile, 'X-PASSWORD=p<a s"w');
+
+  const { client } = await startClient({
+    args: ['--secrets', secretsFile],
+  });
+
+  // Raw "<", percent-encoded space and unicode-escaped quote in one value.
+  server.setContent('/', `<div id="value">p&lt;a%20s\\u0022w</div>`, 'text/html');
+  await client.callTool({
+    name: 'browser_navigate',
+    arguments: { url: server.PREFIX },
+  });
+
+  const response = await client.callTool({
+    name: 'browser_evaluate',
+    arguments: { function: `() => document.getElementById('value').textContent` },
+  });
+  expect(response).toHaveResponse({
+    result: '"<secret>X-PASSWORD</secret>"',
+  });
+});
